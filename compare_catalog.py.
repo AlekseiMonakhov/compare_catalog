@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+import argparse
+import csv
+import re
+from collections import defaultdict
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+Q = Decimal("0.01")
+
+
+def norm_sku(s):
+    # убираем пробелы, приводим к верхнему регистру: " pbm-101 " -> "PBM-101"
+    return re.sub(r"\s+", "", (s or "")).upper()
+
+
+def parse_dec(s):
+    s = (s or "").strip().replace(" ", "").replace(",", ".")
+    if s == "":
+        return None
+    try:
+        return Decimal(s)
+    except InvalidOperation:
+        raise ValueError(f"не число: {s!r}")
+
+
+def parse_int(s):
+    s = (s or "").strip().replace(" ", "")
+    if s == "":
+        return None
+    try:
+        d = Decimal(s.replace(",", "."))
+        if d != d.to_integral_value():
+            raise ValueError
+        return int(d)
+    except Exception:
+        raise ValueError(f"не целое: {s!r}")
+
+
+def money(d):
+    if d is None:
+        return "—"
+    return f"{d.quantize(Q, rounding=ROUND_HALF_UP):.2f}"
+
+
+def signed_money(d):
+    return f"{d:+.2f}"
+
+
+def signed_int(i):
+    return f"{i:+d}"
+
+
+def read_rows(path, expected_cols, header_word="артикул"):
+    rows = []
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        reader = csv.reader(f, delimiter=";")
+        first_nonempty = True
+        data_line = 0
+        for _, row in enumerate(reader, 1):
+            if not row or all((c or "").strip() == "" for c in row):
+                continue
+            if first_nonempty:
+                first_nonempty = False
+                first_cell = (row[0] or "").strip().lower()
+                if first_cell.startswith(header_word) or first_cell == "sku":
+                    continue
+            data_line += 1
+            if len(row) < expected_cols:
+                row = row + [""] * (expected_cols - len(row))
+            rows.append((data_line, row[:expected_cols]))
+    return rows
+
+
+def parse_catalog(path):
+    groups = defaultdict(list)
+    errors = []
+
+    for line, row in read_rows(path, 3):
+        sku = norm_sku(row[0])
+        if not sku:
+            errors.append({"sku": "", "rows": [line], "reason": "пустой артикул"})
+            continue
+
+        try:
+            price = parse_dec(row[1])
+        except ValueError as e:
+            price = None
+            errors.append({"sku": sku, "rows": [line], "reason": f"цена: {e}"})
+
+        try:
+            stock = parse_int(row[2])
+        except ValueError as e:
+            stock = None
+            errors.append({"sku": sku, "rows": [line], "reason": f"остаток: {e}"})
+
+        groups[sku].append({"line": line, "price": price, "stock": stock})
+
+    valid = {}
+    for sku, items in groups.items():
+        keys = set()
+        bad = False
+        for it in items:
+            if it["price"] is None or it["stock"] is None:
+                bad = True
+                keys.add("ERR")
+            else:
+                keys.add((it["price"], it["stock"]))
+
+        if len(keys) > 1:
+            errors.append({
+                "sku": sku,
+                "rows": [x["line"] for x in items],
+                "reason": "конфликтующие строки в текущем каталоге"
+            })
+            continue
+        if bad:
+            continue
+
+        it = items[0]
+        valid[sku] = {
+            "price": it["price"],
+            "stock": it["stock"],
+            "rows": [x["line"] for x in items]
+        }
+
+    return valid, errors
+
+
+def parse_supplier(path):
+    groups = defaultdict(list)
+    review = []
+
+    for line, row in read_rows(path, 5):
+        sku = norm_sku(row[0])
+        if not sku:
+            review.append({"sku": "", "rows": [line], "reason": "пустой артикул"})
+            continue
+
+        name = (row[1] or "").strip()
+        errs = []
+
+        try:
+            pprice = parse_dec(row[2])
+        except ValueError as e:
+            pprice = None
+            errs.append(f"цена упаковки: {e}")
+
+        try:
+            units = parse_int(row[3])
+        except ValueError as e:
+            units = None
+            errs.append(f"штук в упаковке: {e}")
+
+        try:
+            stockp = parse_int(row[4])
+        except ValueError as e:
+            stockp = None
+            errs.append(f"остаток упаковок: {e}")
+
+        groups[sku].append({
+            "line": line,
+            "name": name,
+            "pprice": pprice,
+            "units": units,
+            "stockp": stockp,
+            "errs": errs
+        })
+
+    valid = {}
+
+    for sku, items in groups.items():
+        row_errs = []
+        for it in items:
+            if it["errs"]:
+                row_errs.append(f"стр.{it['line']}: " + "; ".join(it["errs"]))
+
+        if row_errs:
+            review.append({
+                "sku": sku,
+                "rows": [x["line"] for x in items],
+                "reason": "; ".join(row_errs)
+            })
+            continue
+
+        keys = set()
+        for it in items:
+            keys.add((
+                it["name"].casefold(),
+                it["pprice"],
+                it["units"],
+                it["stockp"]
+            ))
+
+        if len(keys) > 1:
+            details = []
+            for it in items:
+                details.append(
+                    f"стр.{it['line']}: цена_уп={money(it['pprice'])}, "
+                    f"шт/уп={it['units']}, ост_уп={it['stockp']}"
+                )
+            review.append({
+                "sku": sku,
+                "rows": [x["line"] for x in items],
+                "reason": "конфликтующие дубли: " + "; ".join(details)
+            })
+            continue
+
+        it = items[0]
+
+        if it["pprice"] is None:
+            sp = None
+            if it["units"] is not None and it["stockp"] is not None and it["units"] > 0:
+                sp = it["stockp"] * it["units"]
+            review.append({
+                "sku": sku,
+                "rows": [it["line"]],
+                "reason": f"пустая цена; остаток в шт={sp if sp is not None else '—'}"
+            })
+            continue
+
+        if it["units"] is None or it["units"] <= 0:
+            review.append({
+                "sku": sku,
+                "rows": [it["line"]],
+                "reason": f"штук в упаковке={it['units']} "
+                          f"(нулевая/некорректная упаковка), пересчёт в шт невозможен"
+            })
+            continue
+
+        if it["stockp"] is None:
+            review.append({
+                "sku": sku,
+                "rows": [it["line"]],
+                "reason": "не удалось прочитать остаток упаковок"
+            })
+            continue
+
+        unit_price = it["pprice"] / Decimal(it["units"])
+        stock_pieces = it["stockp"] * it["units"]
+
+        valid[sku] = {
+            "name": it["name"],
+            "unit_price": unit_price,
+            "stock_pieces": stock_pieces,
+            "rows": [x["line"] for x in items],
+            "dup": len(items) > 1
+        }
+
+    return valid, review, set(groups.keys())
+
+
+def compare(catalog, supplier, supplier_seen):
+    new = []
+    price_ch = []
+    stock_ch = []
+    unchanged = []
+    unavailable = []
+    missing = []
+
+    for sku, s in supplier.items():
+        if s["stock_pieces"] == 0:
+            unavailable.append((sku, s))
+
+        if sku not in catalog:
+            new.append((sku, s))
+            continue
+
+        c = catalog[sku]
+        price_changed = s["unit_price"] != c["price"]
+        stock_changed = s["stock_pieces"] != c["stock"]
+
+        if price_changed:
+            price_ch.append((sku, c, s, s["unit_price"] - c["price"]))
+        if stock_changed:
+            stock_ch.append((sku, c, s, s["stock_pieces"] - c["stock"]))
+        if not price_changed and not stock_changed:
+            unchanged.append((sku, c, s))
+
+    for sku, c in catalog.items():
+        if sku not in supplier_seen:
+            missing.append((sku, c))
+
+    return new, price_ch, stock_ch, unchanged, unavailable, missing
+
+
+def rows_str(rows):
+    return ",".join(str(x) for x in rows)
+
+
+def dup_note(s):
+    if s.get("dup") and len(s["rows"]) > 1:
+        return f"; одинаковые дубли строк {rows_str(s['rows'])} учтены один раз"
+    return ""
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--catalog", required=True, help="CSV текущего каталога")
+    ap.add_argument("--price", required=True, help="CSV прайса поставщика")
+    args = ap.parse_args()
+
+    catalog, cat_err = parse_catalog(args.catalog)
+    supplier, review, seen = parse_supplier(args.price)
+
+    new, price_ch, stock_ch, unchanged, unavailable, missing = compare(
+        catalog, supplier, seen
+    )
+
+    print("=== Сводка ===")
+    print(f"Новые позиции: {len(new)}")
+    print(f"Изменения цены: {len(price_ch)}")
+    print(f"Изменения наличия: {len(stock_ch)}")
+    print(f"Без изменений: {len(unchanged)}")
+    print(f"На проверку/ошибки: {len(review) + len(cat_err)}")
+    print(f"Недоступны для публикации (остаток 0): {len(unavailable)}")
+    print()
+
+    print("=== Новые позиции ===")
+    for sku, s in new:
+        print(f"{sku}; {s['name']}; цена/шт={money(s['unit_price'])}; "
+              f"остаток={s['stock_pieces']} шт; стр. {rows_str(s['rows'])}{dup_note(s)}")
+    if not new:
+        print("—")
+    print()
+
+    print("=== Изменения цены ===")
+    for sku, c, s, delta in price_ch:
+        print(f"{sku}: {money(c['price'])} -> {money(s['unit_price'])} "
+              f"({signed_money(delta)}); остаток {c['stock']} -> {s['stock_pieces']} шт; "
+              f"стр. {rows_str(s['rows'])}{dup_note(s)}")
+    if not price_ch:
+        print("—")
+    print()
+
+    print("=== Изменения наличия ===")
+    for sku, c, s, delta in stock_ch:
+        extra = "; НЕДОСТУПЕН для публикации" if s["stock_pieces"] == 0 else ""
+        print(f"{sku}: {c['stock']} -> {s['stock_pieces']} ({signed_int(delta)}) шт; "
+              f"цена {money(c['price'])} -> {money(s['unit_price'])}; "
+              f"стр. {rows_str(s['rows'])}{dup_note(s)}{extra}")
+    if not stock_ch:
+        print("—")
+    print()
+
+    print("=== Без изменений ===")
+    for sku, c, s in unchanged:
+        print(f"{sku}: цена {money(c['price'])}, остаток {s['stock_pieces']} шт; "
+              f"стр. {rows_str(s['rows'])}{dup_note(s)}")
+    if not unchanged:
+        print("—")
+    print()
+
+    print("=== Ошибки / на проверку ===")
+    for e in review + cat_err:
+        print(f"{e['sku'] or '—'}: стр. {rows_str(e['rows'])}; {e['reason']}")
+    if not review and not cat_err:
+        print("—")
+    print()
+
+    print("=== Нет в прайсе ===")
+    for sku, c in missing:
+        print(f"{sku}: цена {money(c['price'])}, остаток {c['stock']} шт; "
+              f"стр. каталога {rows_str(c['rows'])}")
+    if not missing:
+        print("—")
+    print()
+
+    print("=== Недоступны для публикации ===")
+    for sku, s in unavailable:
+        print(f"{sku}: остаток 0 шт; стр. {rows_str(s['rows'])}")
+    if not unavailable:
+        print("—")
+
+
+if __name__ == "__main__":
+    main()
